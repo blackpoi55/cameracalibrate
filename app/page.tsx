@@ -53,8 +53,13 @@ type CaptureRecord = {
 };
 
 type CaptureResult =
-  | { ok: true; fileName: string }
+  | { ok: true; fileName: string; capture: PersistCaptureJob }
   | { ok: false; message: string };
+
+type PersistCaptureJob = {
+  blob: Blob;
+  record: CaptureRecord;
+};
 
 const HANDLE_STORAGE_KEY = "demointraview-storage-handle";
 const LABEL_STORAGE_KEY = "demointraview-storage-label";
@@ -345,6 +350,17 @@ function Slider({
   );
 }
 
+function shouldIgnoreCaptureShortcut(target: EventTarget | null) {
+  const element = target instanceof HTMLElement ? target : null;
+  if (!element) return false;
+  if (element.closest(".swal2-container,[role='dialog'],[aria-modal='true']")) return true;
+  return element.isContentEditable;
+}
+
+function countPendingCaptures(captureQueueCount: number, persistQueueCount: number) {
+  return captureQueueCount + persistQueueCount;
+}
+
 type ImageStats = {
   r: number;
   g: number;
@@ -597,10 +613,18 @@ export default function Home() {
   const [capturePreviewUrls, setCapturePreviewUrls] = useState<Record<string, string>>({});
   const [captureMessage, setCaptureMessage] = useState("ภาพที่ถ่ายจะถูกเก็บเป็น PNG พร้อมไฟล์ JSON ของ preset");
   const [captureBusy, setCaptureBusy] = useState(false);
+  const [persistBusy, setPersistBusy] = useState(false);
+  const [pendingCaptureCount, setPendingCaptureCount] = useState(0);
   const [referenceImageUrl, setReferenceImageUrl] = useState<string | null>(null);
   const [calibrationStatus, setCalibrationStatus] = useState<string | null>(null);
   const [calibrating, setCalibrating] = useState(false);
 
+  const capturesRef = useRef<CaptureRecord[]>([]);
+  const captureQueueRef = useRef(0);
+  const persistQueueRef = useRef<PersistCaptureJob[]>([]);
+  const processingCaptureQueueRef = useRef(false);
+  const processingPersistQueueRef = useRef(false);
+  const queueCaptureRequestRef = useRef<() => void>(() => {});
   const selectedCapture = captures.find((item) => item.id === selectedCaptureId) ?? null;
   const previewFilter = useMemo(
     () =>
@@ -661,6 +685,7 @@ export default function Home() {
         setStorageLabel(label);
         setStorageMessage(`พร้อมบันทึกลง ${label}`);
         syncPresetForm(presetToLoad);
+        capturesRef.current = nextCaptures;
         setCaptures(nextCaptures);
         replaceSelectedCaptureUrl(null);
         setSelectedCaptureId(nextCaptures[0]?.id ?? null);
@@ -860,9 +885,6 @@ export default function Home() {
         return { ok: false, message };
       }
 
-      const capturesDirectory = await storageHandle.getDirectoryHandle("captures", { create: true });
-      const metadataDirectory = await storageHandle.getDirectoryHandle("meta", { create: true });
-
       const id = buildId("capture");
       const stamp = fileStamp();
       const fileName = `capture-${stamp}.png`;
@@ -883,15 +905,11 @@ export default function Home() {
         height,
       };
 
-      await writeBlobFile(capturesDirectory, fileName, blob);
-      await writeJsonFile(metadataDirectory, metadataFileName, record);
-
-      const nextCaptures = sortCaptures([record, ...captures]);
-      setCaptures(nextCaptures);
-      setSelectedCaptureId(record.id);
-      await writeJsonFile(storageHandle, "manifest.json", nextCaptures);
+      // Persistence is handled by a separate queue so rapid-fire capture
+      // stays limited by frame encoding instead of file system writes.
+      setCaptureMessage(`Queued capture: ${fileName}`);
       setCaptureMessage(`บันทึกภาพแล้ว: ${fileName}`);
-      return { ok: true, fileName };
+      return { ok: true, fileName, capture: { blob, record } };
     } catch {
       const message = "บันทึกภาพไม่สำเร็จ";
       setCaptureMessage(message);
@@ -901,7 +919,6 @@ export default function Home() {
     }
   }, [
     cameraReady,
-    captures,
     description,
     devices,
     presetName,
@@ -913,6 +930,10 @@ export default function Home() {
   ]);
 
   const handleCaptureRequest = useCallback(async () => {
+    queueCaptureRequestRef.current();
+    return;
+
+    /*
     if (captureBusy) return;
 
     const result = await captureStill();
@@ -936,7 +957,141 @@ export default function Home() {
       text: result.message,
       confirmButtonText: "ตกลง",
     });
-  }, [captureBusy, captureStill]);
+    */
+  }, []);
+
+  const persistCapturedFrame = useCallback(
+    async ({ blob, record }: PersistCaptureJob) => {
+      if (!storageHandle) {
+        return { ok: false as const, message: "เลือกปลายทางบันทึกก่อนถ่ายภาพ" };
+      }
+
+      const capturesDirectory = await storageHandle.getDirectoryHandle("captures", { create: true });
+      const metadataDirectory = await storageHandle.getDirectoryHandle("meta", { create: true });
+      await writeBlobFile(capturesDirectory, record.fileName, blob);
+      await writeJsonFile(metadataDirectory, record.metadataFileName, record);
+
+      const nextCaptures = sortCaptures([record, ...capturesRef.current]);
+      capturesRef.current = nextCaptures;
+      setCaptures(nextCaptures);
+      setSelectedCaptureId(record.id);
+      await writeJsonFile(storageHandle, "manifest.json", nextCaptures);
+      setCaptureMessage(`Saved: ${record.fileName}`);
+      return { ok: true as const, fileName: record.fileName };
+    },
+    [storageHandle]
+  );
+
+  const flushPersistQueue = useCallback(async () => {
+    if (processingPersistQueueRef.current) return;
+
+    processingPersistQueueRef.current = true;
+    setPersistBusy(true);
+    try {
+      while (persistQueueRef.current.length > 0) {
+        const next = persistQueueRef.current.shift();
+        setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+        if (!next) continue;
+
+        try {
+          const result = await persistCapturedFrame(next);
+          if (result.ok) {
+            void Swal.fire({
+              toast: true,
+              position: "top-end",
+              icon: "success",
+              title: "บันทึกภาพแล้ว",
+              text: result.fileName,
+              showConfirmButton: false,
+              timer: 700,
+              timerProgressBar: true,
+            });
+            continue;
+          }
+
+          captureQueueRef.current = 0;
+          persistQueueRef.current = [];
+          setPendingCaptureCount(0);
+          await Swal.fire({
+            icon: "warning",
+            title: "ถ่ายภาพไม่สำเร็จ",
+            text: result.message,
+            confirmButtonText: "ตกลง",
+          });
+        } catch {
+          captureQueueRef.current = 0;
+          persistQueueRef.current = [];
+          setPendingCaptureCount(0);
+          await Swal.fire({
+            icon: "warning",
+            title: "ถ่ายภาพไม่สำเร็จ",
+            text: "บันทึกภาพไม่สำเร็จ",
+            confirmButtonText: "ตกลง",
+          });
+        }
+      }
+    } finally {
+      processingPersistQueueRef.current = false;
+      setPersistBusy(false);
+      setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+    }
+  }, [persistCapturedFrame]);
+
+  const runQueuedCaptures = useCallback(async () => {
+    if (processingCaptureQueueRef.current) return;
+
+    processingCaptureQueueRef.current = true;
+    try {
+      while (captureQueueRef.current > 0) {
+        captureQueueRef.current -= 1;
+        setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+
+        const result = await captureStill();
+        if (result.ok) {
+          persistQueueRef.current.push(result.capture);
+          setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+          void flushPersistQueue();
+          continue;
+          /*
+          void Swal.fire({
+            toast: true,
+            position: "top-end",
+            icon: "success",
+            title: "บันทึกภาพแล้ว",
+            text: result.fileName,
+            showConfirmButton: false,
+            timer: 900,
+            timerProgressBar: true,
+          });
+          continue;
+          */
+        }
+
+        captureQueueRef.current = 0;
+        persistQueueRef.current = [];
+        setPendingCaptureCount(0);
+        await Swal.fire({
+          icon: "warning",
+          title: "ถ่ายภาพไม่สำเร็จ",
+          text: result.message,
+          confirmButtonText: "ตกลง",
+        });
+      }
+    } finally {
+      processingCaptureQueueRef.current = false;
+      setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+    }
+  }, [captureStill, flushPersistQueue]);
+
+  const queueCaptureRequest = useCallback(() => {
+    captureQueueRef.current += 1;
+    setPendingCaptureCount(countPendingCaptures(captureQueueRef.current, persistQueueRef.current.length));
+    void runQueuedCaptures();
+  }, [runQueuedCaptures]);
+
+  useEffect(() => {
+    queueCaptureRequestRef.current = queueCaptureRequest;
+  }, [queueCaptureRequest]);
 
   function applyCapturePreset(record: CaptureRecord) {
     setSelectedPresetId(record.presetId);
@@ -971,7 +1126,8 @@ export default function Home() {
           metadataDirectory.removeEntry(record.metadataFileName),
         ]);
 
-        const nextCaptures = captures.filter((capture) => capture.id !== record.id);
+        const nextCaptures = capturesRef.current.filter((capture) => capture.id !== record.id);
+        capturesRef.current = nextCaptures;
         setCaptures(nextCaptures);
         await writeJsonFile(storageHandle, "manifest.json", nextCaptures);
         setCaptureMessage(`ลบภาพแล้ว: ${record.fileName}`);
@@ -1008,7 +1164,7 @@ export default function Home() {
         });
       }
     },
-    [captures, replaceSelectedCaptureUrl, selectedCaptureId, storageHandle]
+    [replaceSelectedCaptureUrl, selectedCaptureId, storageHandle]
   );
 
   useEffect(() => {
@@ -1113,6 +1269,10 @@ export default function Home() {
   }, [captures, storageHandle]);
 
   useEffect(() => {
+    capturesRef.current = captures;
+  }, [captures]);
+
+  useEffect(() => {
     return () => {
       if (referenceImageUrl) URL.revokeObjectURL(referenceImageUrl);
     };
@@ -1126,15 +1286,19 @@ export default function Home() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Enter" || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
-
-      const target = event.target as HTMLElement | null;
-      const tagName = target?.tagName;
-      if (tagName === "BUTTON" || tagName === "INPUT" || tagName === "SELECT" || tagName === "TEXTAREA") {
+      if (
+        event.key !== "Enter" ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey
+      ) {
         return;
       }
+      if (shouldIgnoreCaptureShortcut(event.target)) return;
 
       event.preventDefault();
+      event.stopPropagation();
       void handleCaptureRequest();
     };
 
@@ -1178,9 +1342,16 @@ export default function Home() {
                 type="button"
                 className={styles.primaryButton}
                 onClick={() => void handleCaptureRequest()}
-                disabled={!cameraReady || !storageHandle || captureBusy}
+                disabled={!cameraReady || !storageHandle}
+                title={
+                  pendingCaptureCount > 0
+                    ? `Queued: ${pendingCaptureCount}`
+                    : captureBusy || persistBusy
+                      ? "Saving capture"
+                      : undefined
+                }
               >
-                {captureBusy ? "กำลังบันทึก..." : "ถ่ายภาพ"}
+                {captureBusy || persistBusy ? "กำลังบันทึก..." : "ถ่ายภาพ"}
               </button>
             </div>
           </div>
